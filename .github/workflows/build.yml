@@ -24,6 +24,23 @@ jobs:
       - name: Build release APK
         run: gradle assembleRelease --no-daemon --stacktrace
 
+      - name: Install and launch APK in Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          disable-animations: true
+          script: |
+            adb logcat -c
+            adb install app/build/outputs/apk/release/app-release.apk
+            adb shell am start -W -n com.pechencko.notistar/.MainActivity
+            sleep 5
+            adb shell pidof com.pechencko.notistar
+            if adb logcat -d -s AndroidRuntime:E | grep -q 'Process: com.pechencko.notistar'; then
+              echo "NotiStar crashed during startup"
+              exit 1
+            fi
+
       - name: Rename APK
         run: cp app/build/outputs/apk/release/app-release.apk NotiStar.apk
 
