@@ -34,6 +34,7 @@ jobs:
 
       - name: Install and launch APK in Android emulator
         continue-on-error: true
+        timeout-minutes: 10
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
