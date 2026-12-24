@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">NotiStar iOS</string>
+    <string name="a11y_desc">Нужна только для того, чтобы рисовать капсулу и панель уведомлений поверх экрана блокировки. Содержимое экрана не читается.</string>
+</resources>
