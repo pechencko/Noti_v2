@@ -1,6 +1,7 @@
 package com.pechencko.notistar
 
 import android.app.Notification
+import android.content.ComponentName
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.service.notification.NotificationListenerService
@@ -31,6 +32,10 @@ class NotiListener : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         instance = null
+        try {
+            requestRebind(ComponentName(this, NotiListener::class.java))
+        } catch (e: Exception) {
+        }
     }
 
     override fun onDestroy() {

@@ -31,6 +31,10 @@ class OverlayService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    fun resumeAfterUnlockFlow() {
+        controller?.resumeAfterUnlockFlow()
+    }
+
     override fun onUnbind(intent: Intent?): Boolean {
         controller?.stop()
         controller = null

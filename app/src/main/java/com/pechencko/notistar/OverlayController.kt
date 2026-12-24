@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -16,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.view.ContextThemeWrapper
+import android.view.Display
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
@@ -32,6 +34,7 @@ import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 /**
@@ -43,11 +46,11 @@ import kotlin.math.abs
 class OverlayController(private val svc: AccessibilityService) {
 
     companion object {
-        /** Отступ капсулы от нижнего края экрана (dp). Подгони, чтобы она закрывала стрелку. */
-        private const val CAPSULE_BOTTOM_DP = 28
+        /** Расстояние от НИЖНЕГО КРАЯ ЭКРАНА до нижней границы капсулы (dp). Меньше число = ниже. */
+        private const val CAPSULE_FROM_BOTTOM_DP = 45
 
         /** Ширина капсулы в долях ширины экрана. */
-        private const val CAPSULE_WIDTH_FRACTION = 0.5f
+        private const val CAPSULE_WIDTH_FRACTION = 0.56f
 
         /** Поверх этих приложений (камера, звонок, будильник) капсулу прячем. */
         private val HIDE_PKGS = listOf(
@@ -97,6 +100,18 @@ class OverlayController(private val svc: AccessibilityService) {
     private val expanded = mutableSetOf<String>()
     private var lastBlur = 0
 
+    private var capsuleLp: WindowManager.LayoutParams? = null
+    private var calibrations = 0
+    private var attachRetries = 0
+
+    // фон панели: размытый снимок экрана блокировки
+    private var blurBitmap: Bitmap? = null
+    private var blurBg: ImageView? = null
+    private var capturing = false
+    private var screenshotFailed = false
+    private var captureEpoch = 0
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+
     var progress = 0f
         private set
 
@@ -115,8 +130,10 @@ class OverlayController(private val svc: AccessibilityService) {
                     screenOn = true
                     suppressed = false
                     fgOk = true
+                    screenshotFailed = false
                     main.removeCallbacks(evalRunnable)
                     main.post(evalRunnable)
+                    startPoll()
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     screenOn = false
@@ -141,6 +158,7 @@ class OverlayController(private val svc: AccessibilityService) {
         svc.registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         NotiStore.addListener(storeListener)
         scheduleEvaluate()
+        if (screenOn) startPoll()
     }
 
     fun stop() {
@@ -151,25 +169,23 @@ class OverlayController(private val svc: AccessibilityService) {
         }
         NotiStore.removeListener(storeListener)
         hardDetach()
+        bgExecutor.shutdown()
     }
 
     fun onForegroundWindow(pkg: String?) {
-        if (pkg == null || pkg == svc.packageName) return
-        val ok = HIDE_PKGS.none { pkg.startsWith(it) }
-        if (ok != fgOk) {
-            fgOk = ok
-            scheduleEvaluate()
+        if (pkg != null && pkg != svc.packageName) {
+            fgOk = HIDE_PKGS.none { pkg.startsWith(it) }
         }
+        scheduleEvaluate()
     }
 
     private fun scheduleEvaluate() {
-        main.removeCallbacks(evalRunnable)
-        main.postDelayed(evalRunnable, 90)
+        if (!main.hasCallbacks(evalRunnable)) main.postDelayed(evalRunnable, 90)
     }
 
     private fun evaluate() {
         val items = NotiStore.snapshot()
-        val base = Prefs.enabled(svc) && screenOn && !suppressed && fgOk && km.isKeyguardLocked
+        val base = baseOk()
         if (!base) {
             hardDetach()
             return
@@ -196,6 +212,37 @@ class OverlayController(private val svc: AccessibilityService) {
         animator?.cancel()
         detachPanel()
         detachCapsule()
+        captureEpoch++
+        capturing = false
+        blurBitmap = null
+    }
+
+    /** Экран включён, телефон заблокирован, поверх экрана блокировки нет камеры/звонка. */
+    private fun baseOk(): Boolean =
+        Prefs.enabled(svc) && screenOn && !suppressed && fgOk && km.isKeyguardLocked
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (!screenOn) return
+            if (!baseOk()) {
+                // телефон уже разблокирован — гарантированно убираем капсулу
+                if (capsuleRoot != null || panelRoot != null) hardDetach()
+            } else if (capsuleRoot == null && NotiStore.snapshot().isNotEmpty()) {
+                evaluate()
+            }
+            main.postDelayed(this, 1000)
+        }
+    }
+
+    private fun startPoll() {
+        main.removeCallbacks(pollRunnable)
+        main.postDelayed(pollRunnable, 1000)
+    }
+
+    /** Вызывается, когда невидимая «прокладка» разблокировки закрылась. */
+    fun resumeAfterUnlockFlow() {
+        suppressed = false
+        scheduleEvaluate()
     }
 
     // ------------------------------------------------------------------ геометрия
@@ -226,25 +273,58 @@ class OverlayController(private val svc: AccessibilityService) {
             PixelFormat.TRANSLUCENT
         )
         lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        lp.y = ctx.dp(CAPSULE_BOTTOM_DP)
+        lp.y = 0
         lp.title = "NotiStarCapsule"
 
+        v.alpha = 0f
         try {
             wm.addView(v, lp)
         } catch (e: Exception) {
+            // окно не добавилось (система ещё не готова) — пробуем ещё раз
+            if (attachRetries < 6) {
+                attachRetries++
+                main.postDelayed(evalRunnable, 400)
+            }
             return
         }
+        attachRetries = 0
         capsuleRoot = v
+        capsuleLp = lp
+        calibrations = 0
         lastCapSig = null
         lastTopKey = null
-        v.alpha = (1f - progress * 2f).coerceIn(0f, 1f)
-        v.translationY = ctx.dp(28).toFloat()
-        v.animate().translationY(0f).setDuration(750).setInterpolator(OPEN_EASE).start()
+
+        // Точная посадка: после раскладки смотрим, где капсула реально, и сдвигаем к нужной высоте.
+        v.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> calibrateCapsule(v) }
+
+        // Появление только прозрачностью: сдвиг окна обрезал капсулу пополам
+        v.animate().alpha((1f - progress * 2f).coerceIn(0f, 1f)).setDuration(600).setInterpolator(OPEN_EASE).start()
+
+        scheduleCapture(800)
+    }
+
+    private fun calibrateCapsule(v: View) {
+        val lp = capsuleLp ?: return
+        if (v !== capsuleRoot || v.height == 0 || calibrations >= 4) return
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        val bottom = loc[1] + v.height
+        val desired = screenH() - ctx.dp(CAPSULE_FROM_BOTTOM_DP)
+        val d = desired - bottom
+        if (abs(d) > 2) {
+            calibrations++
+            lp.y -= d
+            try {
+                wm.updateViewLayout(v, lp)
+            } catch (e: Exception) {
+            }
+        }
     }
 
     private fun detachCapsule() {
         val v = capsuleRoot ?: return
         capsuleRoot = null
+        capsuleLp = null
         lastCapSig = null
         lastTopKey = null
         v.animate().cancel()
@@ -362,8 +442,17 @@ class OverlayController(private val svc: AccessibilityService) {
         root.controller = this
         root.list = listV
 
-        val blur = wm.isCrossWindowBlurEnabled
-        scrimV.setBackgroundColor(if (blur) 0x66000000 else 0xB3000000.toInt())
+        val bg = root.findViewById<ImageView>(R.id.blurBg)
+        val shot = blurBitmap
+        val windowBlur = shot == null && screenshotFailed && wm.isCrossWindowBlurEnabled
+        if (shot != null) {
+            bg.setImageBitmap(shot)
+            bg.visibility = View.VISIBLE
+        } else {
+            bg.visibility = View.INVISIBLE
+        }
+        bg.alpha = 0f
+        scrimV.setBackgroundColor(if (shot != null || windowBlur) 0x40000000 else 0xB3000000.toInt())
         scrimV.alpha = 0f
         sheetV.translationY = screenH().toFloat()
 
@@ -376,9 +465,9 @@ class OverlayController(private val svc: AccessibilityService) {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
-        if (blur) {
+        if (windowBlur) {
             lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
-            lp.blurBehindRadius = 0
+            lp.blurBehindRadius = 60
         }
         lp.title = "NotiStarPanel"
 
@@ -389,6 +478,7 @@ class OverlayController(private val svc: AccessibilityService) {
         }
 
         panelRoot = root
+        blurBg = bg
         panelLp = lp
         sheet = sheetV
         scrim = scrimV
@@ -403,6 +493,7 @@ class OverlayController(private val svc: AccessibilityService) {
     private fun detachPanel() {
         val r = panelRoot ?: return
         panelRoot = null
+        blurBg = null
         panelLp = null
         sheet = null
         scrim = null
@@ -443,18 +534,6 @@ class OverlayController(private val svc: AccessibilityService) {
         return rows
     }
 
-    private fun applyBlur(r: Int) {
-        val lp = panelLp ?: return
-        val v = panelRoot ?: return
-        if (lastBlur == r || (lp.flags and WindowManager.LayoutParams.FLAG_BLUR_BEHIND) == 0) return
-        lastBlur = r
-        lp.blurBehindRadius = r
-        try {
-            wm.updateViewLayout(v, lp)
-        } catch (e: Exception) {
-        }
-    }
-
     fun setProgress(p: Float) {
         progress = p.coerceIn(0f, 1f)
         val s = sheet ?: return
@@ -465,7 +544,112 @@ class OverlayController(private val svc: AccessibilityService) {
         list?.alpha = a
         for (c in chips) c.alpha = a
         capsuleRoot?.alpha = (1f - progress * 2f).coerceIn(0f, 1f)
-        applyBlur(((progress * 80f).toInt() / 8) * 8)
+        blurBg?.alpha = progress
+    }
+
+    // ------------------------------------------------------------------ размытый фон
+
+    private fun scheduleCapture(delayMs: Long) {
+        if (blurBitmap != null || capturing || screenshotFailed) return
+        main.postDelayed({ captureBackground() }, delayMs)
+    }
+
+    /** Один снимок экрана блокировки на сеанс: из него делается размытый фон панели. Хранится только в памяти. */
+    private fun captureBackground() {
+        if (blurBitmap != null || capturing || panelRoot != null || capsuleRoot == null || !baseOk()) return
+        capturing = true
+        val epoch = captureEpoch
+        try {
+            svc.takeScreenshot(Display.DEFAULT_DISPLAY, svc.mainExecutor,
+                object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                        val buffer = result.hardwareBuffer
+                        val cs = result.colorSpace
+                        bgExecutor.execute {
+                            var out: Bitmap? = null
+                            try {
+                                val hw = Bitmap.wrapHardwareBuffer(buffer, cs)
+                                if (hw != null) {
+                                    out = makeBlur(hw)
+                                    hw.recycle()
+                                }
+                            } catch (e: Throwable) {
+                            } finally {
+                                try {
+                                    buffer.close()
+                                } catch (e: Throwable) {
+                                }
+                            }
+                            main.post {
+                                if (epoch != captureEpoch) return@post
+                                capturing = false
+                                if (out != null) {
+                                    blurBitmap = out
+                                    blurBg?.let {
+                                        it.setImageBitmap(out)
+                                        it.visibility = View.VISIBLE
+                                    }
+                                } else {
+                                    screenshotFailed = true
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        capturing = false
+                        screenshotFailed = true
+                    }
+                })
+        } catch (e: Throwable) {
+            capturing = false
+            screenshotFailed = true
+        }
+    }
+
+    private fun makeBlur(src: Bitmap): Bitmap {
+        val soft = src.copy(Bitmap.Config.ARGB_8888, false)
+        val h = (90f * soft.height / soft.width).toInt().coerceAtLeast(1)
+        val mid = Bitmap.createScaledBitmap(soft, 270, h * 3, true)
+        soft.recycle()
+        val small = Bitmap.createScaledBitmap(mid, 90, h, true)
+        if (mid !== small) mid.recycle()
+        val bmp = if (small.isMutable) small else small.copy(Bitmap.Config.ARGB_8888, true)
+        boxBlur(bmp, 5, 3)
+        return bmp
+    }
+
+    private fun boxBlur(bmp: Bitmap, r: Int, passes: Int) {
+        val w = bmp.width
+        val h = bmp.height
+        var a = IntArray(w * h)
+        var b = IntArray(w * h)
+        bmp.getPixels(a, 0, w, 0, 0, w, h)
+        repeat(passes) {
+            blurPass(a, b, w, h, r, true)
+            blurPass(b, a, w, h, r, false)
+        }
+        bmp.setPixels(a, 0, w, 0, 0, w, h)
+    }
+
+    private fun blurPass(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int, horizontal: Boolean) {
+        val n = 2 * r + 1
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var rs = 0
+                var gs = 0
+                var bs = 0
+                for (k in -r..r) {
+                    val xx = if (horizontal) (x + k).coerceIn(0, w - 1) else x
+                    val yy = if (horizontal) y else (y + k).coerceIn(0, h - 1)
+                    val p = src[yy * w + xx]
+                    rs += (p shr 16) and 0xFF
+                    gs += (p shr 8) and 0xFF
+                    bs += p and 0xFF
+                }
+                dst[y * w + x] = (0xFF shl 24) or ((rs / n) shl 16) or ((gs / n) shl 8) or (bs / n)
+            }
+        }
     }
 
     // ------------------------------------------------------------------ жесты и анимация
@@ -553,6 +737,7 @@ class OverlayController(private val svc: AccessibilityService) {
         val i = Intent(svc, UnlockActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .putExtra("key", item.key)
+            .putExtra("pkg", item.pkg)
         try {
             svc.startActivity(i)
         } catch (e: Exception) {

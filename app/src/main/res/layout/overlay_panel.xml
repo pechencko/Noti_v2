@@ -3,6 +3,14 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent">
 
+    <ImageView
+        android:id="@+id/blurBg"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="centerCrop"
+        android:visibility="invisible" />
+
     <View
         android:id="@+id/scrim"
         android:layout_width="match_parent"
@@ -19,7 +27,9 @@
             android:layout_height="match_parent"
             android:layout_marginTop="60dp"
             android:clipToPadding="false"
-            android:paddingBottom="100dp" />
+            android:fadingEdgeLength="40dp"
+            android:paddingBottom="100dp"
+            android:requiresFadingEdge="vertical" />
 
         <TextView
             android:id="@+id/todayChip"
