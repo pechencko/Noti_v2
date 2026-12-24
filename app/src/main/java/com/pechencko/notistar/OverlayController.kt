@@ -44,17 +44,19 @@ class OverlayController(private val svc: AccessibilityService) {
 
     companion object {
         /** Отступ капсулы от нижнего края экрана (dp). Подгони, чтобы она закрывала стрелку. */
-        private const val CAPSULE_BOTTOM_DP = 20
+        private const val CAPSULE_BOTTOM_DP = 28
 
         /** Ширина капсулы в долях ширины экрана. */
-        private const val CAPSULE_WIDTH_FRACTION = 0.62f
+        private const val CAPSULE_WIDTH_FRACTION = 0.5f
 
-        /** Окна этих пакетов считаем экраном блокировки. Если капсула пропадает — добавь пакет сюда. */
-        private val LOCK_PKGS = listOf(
-            "com.android.systemui",
-            "com.samsung.android.app.aodservice",
-            "com.samsung.android.keyguard",
-            "com.samsung.systemui"
+        /** Поверх этих приложений (камера, звонок, будильник) капсулу прячем. */
+        private val HIDE_PKGS = listOf(
+            "com.sec.android.app.camera",
+            "com.samsung.android.incallui",
+            "com.android.incallui",
+            "com.google.android.dialer",
+            "com.samsung.android.dialer",
+            "com.sec.android.app.clockpackage"
         )
 
         private val OPEN_EASE = PathInterpolator(0.22f, 1f, 0.36f, 1f)
@@ -75,6 +77,12 @@ class OverlayController(private val svc: AccessibilityService) {
     // --- капсула
     private var capsuleRoot: View? = null
     private var lastCapSig: String? = null
+    private var lastTopKey: String? = null
+    private var emptyPending = false
+    private val emptyRunnable = Runnable {
+        emptyPending = false
+        if (NotiStore.snapshot().isEmpty() && panelRoot == null) detachCapsule()
+    }
     private var cDownY = 0f
     private var cDragging = false
 
@@ -147,7 +155,7 @@ class OverlayController(private val svc: AccessibilityService) {
 
     fun onForegroundWindow(pkg: String?) {
         if (pkg == null || pkg == svc.packageName) return
-        val ok = LOCK_PKGS.any { pkg.startsWith(it) }
+        val ok = HIDE_PKGS.none { pkg.startsWith(it) }
         if (ok != fgOk) {
             fgOk = ok
             scheduleEvaluate()
@@ -169,10 +177,15 @@ class OverlayController(private val svc: AccessibilityService) {
         if (items.isEmpty()) {
             if (panelRoot != null && progress > 0f) {
                 if (animator?.isRunning != true) animateTo(0f) { evaluate() }
-            } else {
-                detachCapsule()
+            } else if (capsuleRoot != null && !emptyPending) {
+                emptyPending = true
+                main.postDelayed(emptyRunnable, 800)
             }
             return
+        }
+        if (emptyPending) {
+            main.removeCallbacks(emptyRunnable)
+            emptyPending = false
         }
         attachCapsule()
         updateCapsule(items)
@@ -223,8 +236,9 @@ class OverlayController(private val svc: AccessibilityService) {
         }
         capsuleRoot = v
         lastCapSig = null
+        lastTopKey = null
         v.alpha = (1f - progress * 2f).coerceIn(0f, 1f)
-        v.translationY = ctx.dp(56).toFloat()
+        v.translationY = ctx.dp(28).toFloat()
         v.animate().translationY(0f).setDuration(750).setInterpolator(OPEN_EASE).start()
     }
 
@@ -232,6 +246,7 @@ class OverlayController(private val svc: AccessibilityService) {
         val v = capsuleRoot ?: return
         capsuleRoot = null
         lastCapSig = null
+        lastTopKey = null
         v.animate().cancel()
         try {
             wm.removeViewImmediate(v)
@@ -242,25 +257,26 @@ class OverlayController(private val svc: AccessibilityService) {
     private fun updateCapsule(items: List<NotiItem>) {
         val v = capsuleRoot ?: return
         val top = items.first()
-        val sig = top.key + "|" + top.time + "|" + items.size
+        val appCount = items.count { it.pkg == top.pkg }
+        val sig = top.key + "|" + top.title + "|" + top.text + "|" + appCount
         if (sig == lastCapSig) return
-        val changed = lastCapSig != null
+        val newTop = lastTopKey != null && lastTopKey != top.key
         lastCapSig = sig
+        lastTopKey = top.key
 
         v.findViewById<ImageView>(R.id.capIcon).setImageDrawable(top.iconDrawable(ctx))
         v.findViewById<TextView>(R.id.capTitle).text = top.title.ifEmpty { top.appName }
         v.findViewById<TextView>(R.id.capText).text = top.text.ifEmpty { top.appName }
         val count = v.findViewById<TextView>(R.id.capCount)
-        if (items.size > 1) {
-            count.text = "+" + (items.size - 1)
+        if (appCount > 1) {
+            count.text = appCount.toString()
             count.visibility = View.VISIBLE
         } else {
             count.visibility = View.GONE
         }
-        v.findViewById<View>(R.id.peek1).visibility = if (items.size > 1) View.VISIBLE else View.GONE
-        v.findViewById<View>(R.id.peek2).visibility = if (items.size > 2) View.VISIBLE else View.GONE
 
-        if (changed) {
+        // «Пружинка» только когда пришло новое уведомление, а не при каждом обновлении
+        if (newTop) {
             v.scaleX = 0.94f
             v.scaleY = 0.94f
             v.animate().scaleX(1f).scaleY(1f).setDuration(450).setInterpolator(OPEN_EASE).start()

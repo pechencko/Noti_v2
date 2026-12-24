@@ -16,8 +16,12 @@ object NotiStore {
 
     @Synchronized
     fun put(item: NotiItem) {
+        val old = items[item.key]
         items[item.key] = item
-        fire()
+        val same = old != null &&
+            old.title == item.title && old.text == item.text && old.time == item.time &&
+            (old.picture == null) == (item.picture == null)
+        if (!same) fire()
     }
 
     @Synchronized

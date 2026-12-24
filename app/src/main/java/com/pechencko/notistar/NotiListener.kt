@@ -11,6 +11,17 @@ class NotiListener : NotificationListenerService() {
     companion object {
         @Volatile
         var instance: NotiListener? = null
+
+        /** Приложения, чьи уведомления не показываем (часть имени пакета, без регистра). */
+        private val BLOCKED_PKG_PARTS = listOf("livebridge", "live.bridge")
+
+        private val SKIP_CATEGORIES = setOf(
+            Notification.CATEGORY_TRANSPORT,
+            Notification.CATEGORY_PROGRESS,
+            Notification.CATEGORY_SERVICE,
+            Notification.CATEGORY_STATUS,
+            Notification.CATEGORY_NAVIGATION
+        )
     }
 
     override fun onListenerConnected() {
@@ -64,6 +75,13 @@ class NotiListener : NotificationListenerService() {
     private fun build(sbn: StatusBarNotification): NotiItem? {
         val n = sbn.notification ?: return null
         if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return null
+        // Постоянные уведомления (VPN, плеер, скорость сети, LiveBridge) постоянно обновляются:
+        // из-за них капсула моргала. Не показываем их вообще.
+        if (sbn.isOngoing || !sbn.isClearable) return null
+        if (n.flags and Notification.FLAG_FOREGROUND_SERVICE != 0) return null
+        if (n.category in SKIP_CATEGORIES) return null
+        val low = sbn.packageName.lowercase()
+        if (BLOCKED_PKG_PARTS.any { low.contains(it) }) return null
         val ex = n.extras
         val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val text = (ex.getCharSequence(Notification.EXTRA_TEXT)
