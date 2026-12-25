@@ -9,10 +9,24 @@ import android.os.Bundle
 /** Невидимая «прокладка»: просит разблокировать телефон и открывает приложение уведомления. */
 class UnlockActivity : Activity() {
 
+    private var started = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setShowWhenLocked(true)
+    }
 
+    override fun onResume() {
+        super.onResume()
+        if (started) return
+        started = true
+        // Запрос разблокировки работает только когда окно уже на экране — поэтому не в onCreate
+        window.decorView.post { begin() }
+        // страховка: не висеть вечно
+        window.decorView.postDelayed({ if (!isFinishing) finish() }, 45000)
+    }
+
+    private fun begin() {
         val item = intent.getStringExtra("key")?.let { NotiStore.get(it) }
         val pkg = item?.pkg ?: intent.getStringExtra("pkg")
         val km = getSystemService(KeyguardManager::class.java)
@@ -36,7 +50,8 @@ class UnlockActivity : Activity() {
                 }
 
                 override fun onDismissError() {
-                    finish()
+                    // не вышло показать запрос — всё равно отправляем в приложение, откроется после разблокировки
+                    go()
                 }
             })
         } else {
@@ -56,13 +71,18 @@ class UnlockActivity : Activity() {
                         ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
                     )
                 }
-                pi.send(this, 0, null, null, null, null, opts.toBundle())
-                started = true
+                // Через активити: система считает, что запуск делает видимое приложение — так надёжнее
+                try {
+                    startIntentSender(pi.intentSender, null, 0, 0, 0, opts.toBundle())
+                    started = true
+                } catch (e: Exception) {
+                    pi.send(this, 0, null, null, null, null, opts.toBundle())
+                    started = true
+                }
             } catch (e: Exception) {
             }
         }
         if (!started && pkg != null) {
-            // запасной вариант: просто открыть приложение
             val li = packageManager.getLaunchIntentForPackage(pkg)
             if (li != null) {
                 try {

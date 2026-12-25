@@ -105,7 +105,8 @@ class MainActivity : Activity() {
         val post = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         status.text = mark(listener) + " Доступ к уведомлениям\n" +
             mark(a11y) + " Служба специальных возможностей\n" +
-            mark(post) + " Уведомления приложения"
+            mark(post) + " Уведомления приложения" +
+            "\n\n" + Diag.cap + "\n" + Diag.shot + "\n" + Diag.pos
     }
 
     private fun mark(ok: Boolean) = if (ok) "✅" else "❌"

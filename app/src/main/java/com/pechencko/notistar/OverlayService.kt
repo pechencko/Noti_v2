@@ -1,6 +1,7 @@
 package com.pechencko.notistar
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 
@@ -19,6 +20,9 @@ class OverlayService : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
+        val can = ((serviceInfo?.capabilities ?: 0) and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+        Diag.cap = if (can) "Право на снимок экрана: есть"
+        else "Право на снимок экрана: НЕТ. Выключи и снова включи службу в специальных возможностях"
         controller?.stop()
         controller = OverlayController(this).also { it.start() }
     }
